@@ -88,6 +88,9 @@ class Sim:
         self.last_stale: float | None = None
         self.election_time: float | None = None
         self.first_write_after_election: float | None = None
+        self.first_serve: float | None = None      # first local read served *after* election
+        self.cert_ppm: float | None = None         # width of the first post-election certificate
+        self.fenced_after_election = 0
         self._schedule(0.0, "heartbeat", {})
         self._schedule(0.0, "read", {})
         self._schedule(0.0, "write", {})
@@ -138,6 +141,8 @@ class Sim:
                 if len(n.obs) >= 2:
                     iv = clockest.bound_minrtt(n.obs[-window:], dvar)
                     hi = iv.hi if hi is None else max(hi, iv.hi)
+            if hi is not None and self.cert_ppm is None:
+                self.cert_ppm = 1e6 * (hi - 1.0)
             if hi is None:
                 # no certificate yet: fall back to the declared budget, or refuse
                 if cfg.assumed_drift <= 0.0:
@@ -162,6 +167,8 @@ class Sim:
         for node in self.nodes:
             if node.idx == idx:
                 continue
+            if node.idx == 0 and self.t >= self.cfg.crash_at:
+                continue  # partitioned: the old leader cannot hear the new one
             arrive = self.t + self._delay()
             heard = self.clock(node, arrive)
             node.last_heard = heard
@@ -196,7 +203,12 @@ class Sim:
         node = self.nodes[idx]
         node.leader_belief = True
         node.value = self.committed  # a winner is assumed to hold every committed write
-        node.lease_until = self.clock(node, self.t) + self.cfg.lease
+        # A new leader has heard from nobody since the election: it holds no lease
+        # yet and must earn one from a heartbeat round before serving locally.
+        node.lease_until = float("-inf")
+        self.cert_ppm = None
+        self.first_serve = None
+        self.fenced_after_election = 0
         for other in self.nodes:  # samples were taken against the old leader's clock
             other.obs.clear()
         self._schedule(self.t + self.cfg.discovery, "discover", {"idx": idx})
@@ -226,8 +238,12 @@ class Sim:
         else:
             if self.clock(node, self.t) >= node.lease_until:
                 self.rejected += 1
+                if self.election_time is not None and node.idx == self.leader:
+                    self.fenced_after_election += 1
                 return
             latency = self.cfg.read_service
+            if self.election_time is not None and self.first_serve is None:
+                self.first_serve = self.t
         self.latencies.append(latency)
         if node.value < self.committed:
             self.stale += 1
@@ -285,6 +301,11 @@ class Sim:
             "p99_read_ms": pct(0.99),
             "committed_writes": self.committed,
             "election_at_s": self.election_time,
+            "first_serve_after_election_ms": (
+                None if self.first_serve is None or self.election_time is None
+                else 1000.0 * (self.first_serve - self.election_time)),
+            "fenced_reads_after_election": self.fenced_after_election,
+            "cert_ppm": self.cert_ppm,
             "stale_window_ms": gap,
             "safe": self.stale == 0,
         }
