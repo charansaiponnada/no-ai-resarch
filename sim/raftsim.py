@@ -16,6 +16,8 @@ import random
 from dataclasses import dataclass, asdict
 from statistics import mean
 
+from sim import clockest
+
 PROTOCOLS = ("read_index", "lease_wall", "lease_mono", "lease_adaptive")
 
 
@@ -33,6 +35,7 @@ class Config:
     skew: float = 0.0          # static per-node wall offset, uniform in +/- skew
     drift: float = 0.0         # per-node clock rate error, uniform in +/- drift
     assumed_drift: float = 0.0  # drift the protocol is willing to budget for
+    delay_var: float = 0.0      # declared bound on one leg's delay spread
     step_at: float = -1.0      # when the leader's wall clock is stepped
     step_size: float = 0.0     # step in seconds, negative = jumps backwards
     crash_at: float = 10.0     # leader is isolated from here on
@@ -44,19 +47,20 @@ class Config:
 
 
 class Node:
-    __slots__ = ("idx", "wall_offset", "drift", "alive", "value", "lease_until",
+    __slots__ = ("idx", "wall_offset", "drift", "boot", "alive", "value", "lease_until",
                  "last_heard", "leader_belief", "obs")
 
-    def __init__(self, idx: int, wall_offset: float, drift: float) -> None:
+    def __init__(self, idx: int, wall_offset: float, drift: float, boot: float) -> None:
         self.idx = idx
         self.wall_offset = wall_offset
         self.drift = drift
+        self.boot = boot
         self.alive = True
         self.value = 0
         self.lease_until = float("-inf")
         self.last_heard = float("-inf")
         self.leader_belief = False
-        self.obs: list[float] = []
+        self.obs: list[tuple[float, float, float]] = []
 
 
 class Sim:
@@ -68,7 +72,8 @@ class Sim:
         self.t = 0.0
         self.nodes = [
             Node(i, self.rng.uniform(-cfg.skew, cfg.skew),
-                 -cfg.drift if i == 0 else cfg.drift)
+                 -cfg.drift if i == 0 else cfg.drift,
+                 self.rng.uniform(0.0, 1e5))
             for i in range(cfg.n)
         ]
         self.leader = 0
@@ -94,12 +99,12 @@ class Sim:
     def clock(self, node: Node, t: float) -> float:
         if self.cfg.protocol == "lease_wall":
             return t * (1.0 + node.drift) + node.wall_offset
-        return t * (1.0 + node.drift)
+        return node.boot + t * (1.0 + node.drift)
 
     def from_clock(self, node: Node, c: float) -> float:
         if self.cfg.protocol == "lease_wall":
             return (c - node.wall_offset) / (1.0 + node.drift)
-        return c / (1.0 + node.drift)
+        return (c - node.boot) / (1.0 + node.drift)
 
     # -- event plumbing -----------------------------------------------------
     def _schedule(self, t: float, kind: str, payload: dict) -> None:
@@ -122,9 +127,26 @@ class Sim:
         rtt = 3.0 * cfg.oneway
         drift = cfg.lease * (2.0 * cfg.assumed_drift) / (1.0 + cfg.assumed_drift)
         if cfg.protocol == "lease_adaptive":
-            # bound relative clock motion from timestamp samples seen so far
-            spans = [max(o) - min(o) for o in (n.obs[-20:] for n in self.nodes[1:]) if len(o) >= 2]
-            drift = max(spans) if spans else 0.0
+            # m = L(1 - 1/rho_hi) + u(1+rb): the tight term is *measured*; the
+            # only declared quantity is the delay spread, in cfg.delay_var.
+            # rho_hi, not rho_lo: a fast follower keeps a shorter promise, and
+            # that is the direction that can expose a stale read.
+            dvar = cfg.delay_var or 4.0 * cfg.jitter
+            window = max(4, int(30.0 / cfg.heartbeat))
+            hi = None
+            for n in self.nodes[1:]:
+                if len(n.obs) >= 2:
+                    iv = clockest.bound_minrtt(n.obs[-window:], dvar)
+                    hi = iv.hi if hi is None else max(hi, iv.hi)
+            if hi is None:
+                # no certificate yet: fall back to the declared budget, or refuse
+                if cfg.assumed_drift <= 0.0:
+                    return float("inf")
+                hi = (1.0 + cfg.assumed_drift) / (1.0 - cfg.assumed_drift)
+            if hi <= 0.0:
+                return float("inf")
+            drift = max(0.0, cfg.lease * (1.0 - 1.0 / hi))
+            return rtt * (1.0 + clockest.RB) + drift
         return rtt + drift
 
     # -- handlers -----------------------------------------------------------
@@ -144,9 +166,10 @@ class Sim:
             heard = self.clock(node, arrive)
             node.last_heard = heard
             node.lease_until = heard + self.cfg.lease
-            node.obs.append(heard - send_local)
             ack = arrive + self._delay()
-            acks.append((ack, heard, self.clock(node, ack)))
+            ack_local = self.clock(leader, ack)
+            node.obs.append((send_local, heard, ack_local))
+            acks.append((ack, heard, ack_local))
         acks.sort()
         needed = self.cfg.n // 2  # acknowledgements besides the leader
         if len(acks) >= needed:
@@ -174,6 +197,8 @@ class Sim:
         node.leader_belief = True
         node.value = self.committed  # a winner is assumed to hold every committed write
         node.lease_until = self.clock(node, self.t) + self.cfg.lease
+        for other in self.nodes:  # samples were taken against the old leader's clock
+            other.obs.clear()
         self._schedule(self.t + self.cfg.discovery, "discover", {"idx": idx})
         self._schedule(self.t + self.cfg.heartbeat, "heartbeat", {})
 

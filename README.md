@@ -31,34 +31,52 @@ Protocols:
 | `read_index` | quorum-confirmed read, safe by construction, +1 RTT |
 | `lease_wall` | lease on the wall clock, zero safety margin (the bug) |
 | `lease_mono` | lease on a monotonic clock, margin = 3 RTT + budgeted drift |
-| `lease_adaptive` | monotonic clock, margin estimated from observed clock motion |
+| `lease_adaptive` | monotonic clock, margin from a measured bound on the relative clock rate (`sim/clockest.py`) |
 
 ## Run
 
 ```bash
 python bench/run.py --out results/base.json
 python bench/sweep.py --out results/sweep.json
+python bench/estcheck.py --out results/est.json
+python sim/clockest.py            # estimator contract, no simulator
 python eval/check.py results/*.json
 ```
 
 `eval/check.py` exits non-zero if a claiming protocol serves stale data or the
 counters are inconsistent. Wire it into the run command so no unsafe run passes.
+`bench/estcheck.py` asserts that the measured interval contains the true
+relative rate in every cell; `sim/clockest.py` checks the estimator's algebra
+against synthetic data and shows what a violated delay bound does.
 
 ## Baseline (3 seeds, `python bench/sweep.py`)
 
+Cells show `unavailable% / p99`; a stale read anywhere in the cell fails it.
+
 | cell | read_index | lease_wall | lease_mono | lease_adaptive |
 |---|---|---|---|---|
-| clean | safe, 3.47% unavail, 2.20ms p99 | safe, 0.14% | safe, 0.16% | safe, 0.16% |
-| skew 50ms | safe | safe | safe | safe |
-| drift 200ppm | safe | safe | safe | safe |
-| drift 5% unbudgeted | safe | **stale** | **stale** | safe, 0.30% |
-| drift 5% budgeted | safe | **stale** | safe, 0.13% | safe, 0.30% |
-| step -50ms during partition | safe | **stale (20 reads)** | safe | safe |
-| slow net (20ms oneway) | safe, 40ms | safe | safe | safe |
+| clean | 3.54% / 2.20ms | 0.16% / 0.20ms | 0.16% / 0.20ms | 0.16% / 0.20ms |
+| skew 50ms | 3.54% / 2.20ms | 0.16% / 0.20ms | 0.16% / 0.20ms | 0.16% / 0.20ms |
+| drift 200ppm | 3.57% / 2.20ms | 0.16% / 0.20ms | 0.16% / 0.20ms | 0.16% / 0.20ms |
+| drift 0.5%, budget 200ppm | 3.55% / 2.20ms | 0.13% / 0.20ms | 0.14% / 0.20ms | 0.18% / 0.20ms |
+| drift 5%, no budget | 3.41% / 2.20ms | **STALE 3** | **STALE 3** | 0.13% / 0.20ms |
+| drift 5%, budget 5% | 3.41% / 2.20ms | **STALE 3** | 0.13% / 0.20ms | 0.13% / 0.20ms |
+| step -50ms in partition | 3.54% / 2.20ms | **STALE 15** | 0.16% / 0.20ms | 0.16% / 0.20ms |
+| slow net (20ms oneway) | 3.61% / 40.20ms | 0.10% / 0.20ms | 0.27% / 0.20ms | 0.29% / 0.20ms |
 
-Current best safety-plus-latency point: `lease_mono` with the drift budget set
-correctly — 0.13% unavailable at 0.20ms p99. `lease_wall` is cheaper on the
-clean matrix and unsafe exactly where it matters.
+Two readings matter. First, `lease_mono` and `lease_wall` go stale exactly when
+the real drift exceeds what was budgeted — 5% here — and nothing in the system
+notices. Second, `lease_adaptive` survives that cell with no declared budget at
+all, because it measures the rate instead of being told it, and pays 0.13% of
+reads for the privilege.
+
+`bench/estcheck.py`: interval coverage 100% in every cell; the interval is about
+8× wider than the error it has to cover (median |error| / half-width = 0.12).
+
+The 0.5%-vs-200ppm cell is a deliberate null result: the model's election plus
+commit floor is ~2 ms, so a 2 ms lease error is not observable. That is a
+resolution limit of this simulator, not evidence that the under-declared budget
+is harmless.
 
 ## Grounding literature
 
@@ -66,13 +84,23 @@ clean matrix and unsafe exactly where it matters.
 - Paxos vs Raft: Have we reached consensus on distributed consensus? — arXiv 2004.05074
 - The End of Consensus Research? — arXiv 2610.30114
 - Eliminating Servers in State Machine Replication — arXiv 2611.01363
+- Moon, Skelly, Towsley, *Estimation and removal of clock skew from network
+  delay measurements*, INFOCOM 1999 — the estimator's classical ancestor
+- Paxson, *On calibrating measurements of packet transit times*, SIGMETRICS 1998
 
 ## Known limits of the model
 
 - No log truncation, no membership changes, no disk faults; replication is an
   oracle that commits.
 - One leader crash per run, at a fixed time; no repeated partitions.
-- Latency is synthetic (normal one-way delay); no real RPC stack.
+- Latency is synthetic; the default jitter is normal, whose tails are unbounded,
+  so the estimator's delay-spread declaration (`delay_var`) is an assumption the
+  model cannot enforce. This is the residual assumption of the whole design, and
+  the reason `sim/clockest.py` includes a case where it is deliberately violated.
+- The 2 ms election-plus-commit floor hides lease errors below ~2000 ppm.
+- After the crash the surviving nodes all share one drift value, so the new
+  leader measures a relative rate of ~1 and its margin collapses; real clusters
+  would not be that symmetric. The pre-crash margin is the meaningful one.
 
 These are deliberate: they make the safety argument auditable and the
 experiments fast enough to sweep.

@@ -22,6 +22,7 @@ CELLS = [
     ("clean", {}),
     ("skew50ms", {"skew": 0.05}),
     ("drift200ppm", {"drift": 200e-6, "assumed_drift": 200e-6}),
+    ("drift2000ppm_underbudgeted", {"drift": 5000e-6, "assumed_drift": 200e-6}),
     ("drift5pct_unbudgeted", {"drift": 0.05}),
     ("drift5pct_budgeted", {"drift": 0.05, "assumed_drift": 0.05}),
     ("step_during_partition", {"step_at": 10.5, "step_size": -0.05}),
@@ -44,6 +45,8 @@ def main() -> None:
             rows.append({
                 "cell": name,
                 "protocol": protocol,
+                "drift": overrides.get("drift", 0.0),
+                "assumed_drift": overrides.get("assumed_drift", 0.0),
                 "stale_reads": sum(r["stale_reads"] for r in runs),
                 "unavailable_read_rate_pct": sum(r["unavailable_read_rate_pct"] for r in runs) / len(runs),
                 "p99_read_ms": sum(r["p99_read_ms"] for r in runs) / len(runs),
