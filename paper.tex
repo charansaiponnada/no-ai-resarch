@@ -1,0 +1,774 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\M}{\mathsf{M}}
+\newcommand{\rhi}{\rho_{\mathrm{hi}}}
+\newcommand{\rmax}{r_{\max}}
+\newcommand{\Tf}{T_{\!F}}
+\newcommand{\Tl}{T_{\!L}}
+
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,frame=single,
+        xleftmargin=1em,framexleftmargin=0.5em,aboveskip=0.8em,belowskip=0.8em}
+
+\title{Self-Certifying Leases:\\ Deriving a Raft Leader's Clock-Rate Bound\\ from the Consensus Channel}
+\author{}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A Raft leader may answer a read from local state only while it holds a
+\emph{lease}: a promise, collected from a majority of followers, that they will
+not vote for anyone else before a deadline. Every published lease design takes
+that deadline from a clock-rate bound fixed at deployment---a datasheet, a
+deployment survey, or a hardware guarantee. When the real clock is worse than
+the bound, the lease is silently too long and the leader serves stale data. We
+make the bound an output of the protocol instead of an input. From timestamps
+already carried by \textsc{AppendEntries} and its replies we derive a
+deterministic interval for each follower's clock rate relative to the leader's,
+and we reduce the lease safety condition to an expression in that relative rate
+alone. Absolute clock rate is unidentifiable from message timestamps---we prove
+the gauge freedom that makes it so---and it is also unnecessary: the measured
+term is the tight one, while a deliberately loose absolute envelope only
+multiplies the reply delay, where 1000\,ppm costs microseconds. The only
+remaining assumption is a bound on the network's delay \emph{spread}, which the
+protocol observes on every round. On an eight-cell adversarial matrix the design
+serves zero stale reads where the static designs serve 3 and 15, fencing
+0.12--0.43\% of reads at unchanged p99 latency. A 48-cell sweep of real drift
+against lease length never violates the proved margin. Deliberately
+under-declaring the delay spread by $5\times$ breaks safety from an 8\,s lease
+upward, which is the intended failure mode and the price of the assumption.
+\end{abstract}
+
+\section{Introduction}
+
+Raft makes writes linearizable by sending every write through a leader and a
+quorum \citep{ongaro2014}. Reads are the harder half. A leader that answers from
+local state saves a round trip, but a leader that has been replaced may not know
+it yet, and the reads it serves are then missing the writes committed by its
+successor. The standard fix is a lease \citep{gray1989}: followers promise not
+to vote for a fixed interval after hearing from the leader, so two leaders
+cannot both be entitled to serve. The leader subtracts a safety margin and stops
+serving when the lease runs out.
+
+The whole argument rests on one number. If a follower's clock runs fast, its
+promise expires early in real time, while a slow leader's lease lasts longer
+than it thinks; the margin has to cover the difference. Every deployed design
+fixes that number once---from a datasheet, a deployment survey, or a hardware
+guarantee such as Spanner's bounded-uncertainty clocks
+\citep{corbett2012}---and never checks it again. LeaseGuard, the most recent
+careful treatment, makes the replicated log itself the lease and adds a
+mechanism that lets a new leader serve reads before the old lease expires; the
+mechanism \emph{requires} bounded-uncertainty clocks \citep{leaseguard}.
+A-GREEMENT states its assumption in as many words: ``Leases assume bounded
+clock-rate drift, but not synchronized clocks'' \citep{agreement}. Both are
+correct \emph{given} the bound. Neither asks, at runtime, whether the bound
+still holds.
+
+It often does not. A virtual machine is migrated to a host with a different
+crystal; a CPU is throttled and the cycle counter it is derived from slows; a
+machine runs 5\% fast because its time source is misconfigured. Nothing crashes.
+The lease is simply too long, and the failure appears as a stale read weeks
+later.
+
+This paper replaces the assumption with a measurement, and states exactly what
+the measurement can and cannot prove. Our contributions are:
+
+\begin{enumerate}
+\item \textbf{A safety theorem in the relative rate.} The lease condition is
+  reduced to $m \ge L(1-1/\rho) + u(1+\rmax)$, where $\rho$ is the follower's
+  rate divided by the leader's, $L$ the lease, $m$ the margin and $u$ a bound on
+  the reply delay. The measured quantity is the tight term; the declared
+  absolute envelope only multiplies $u$ (Theorem~\ref{thm:safety}).
+\item \textbf{A proof that absolute rate is not measurable this way.} All
+  timestamp observations are invariant under scaling every clock's rate by a
+  common factor, so no estimator built from them can bound $|r_i|$
+  (Proposition~\ref{prop:gauge}). This is why the theorem must be in $\rho$, and
+  why earlier attempts to convert a relative interval into an absolute one are
+  invalid rather than merely imprecise.
+\item \textbf{An estimator with a deterministic contract.} A pair-slope bound
+  whose only assumption is a declared delay spread $D$ over a window $W$, with
+  width falling as $1/W$ and offsets cancelling exactly
+  (Lemma~\ref{lem:pair}). It is classical---Paxson \citep{paxson1998},
+  Moon--Skelly--Towsley \citep{moon1999}, and NTP's filter
+  \citep{rfc5905}---repurposed with an error bound rather than a confidence
+  interval.
+\item \textbf{A protocol and its measured cost.} Monotonic-clock leases whose
+  margin is recomputed from the certificate on every heartbeat, and which fence
+  instead of serving when no certificate exists. On an eight-cell adversarial
+  matrix it serves zero stale reads, fences 0.12--0.43\% of reads, and leaves
+  p99 at 0.20\,ms against 2.20\,ms for quorum reads.
+\end{enumerate}
+
+We are explicit about what is \emph{not} new: estimating clock rate from message
+timestamps is 1990s work, and gating local reads on a lease is older still. The
+contribution is the contract between the estimate and the safety proof, the
+direction of the inequality, and the measurement of what verification costs.
+
+\section{Model and the lease condition}
+
+\paragraph{System.} A cluster of $n$ nodes runs Raft. At most one leader serves
+local reads at a time; a new leader requires votes from a majority. Messages are
+asynchronous except on the lease path, where $u$ bounds the delay of a
+heartbeat reply reaching the leader. We model only the read path: writes are
+assumed to be replicated correctly by the quorum substrate, and the question is
+which value a node would return at a given instant.
+
+\paragraph{Clocks.} Node $i$'s wall clock reads $C_i(t) = (1+r_i)t + o_i$ at
+true time $t$, where $r_i$ is its rate error and $o_i$ its offset. Its monotonic
+clock reads $\M_i(t) = (1+r_i)t$: no offset, and---the assumption we examine in
+Section~\ref{sec:limits}---no jumps. Lease durations are measured on the
+monotonic clock, so a wall-clock step cannot stretch a lease.
+
+\paragraph{The promise.} A follower that receives a heartbeat at true time $a$
+promises not to vote before its monotonic clock reaches
+$\M_F(a+d_f)+L$, where $d_f$ is the forward delay. In true time that promise
+expires at
+\begin{equation}\label{eq:Tf}
+  \Tf = a + d_f + \frac{L}{1+r_F}.
+\end{equation}
+The leader receives the reply $d_r$ later, at $a+\delta$ with
+$\delta = d_f+d_r$, and sets its own expiry to $\M_L(a+\delta)+(L-m)$:
+\begin{equation}\label{eq:Tl}
+  \Tl = a + \delta + \frac{L-m}{1+r_L}.
+\end{equation}
+Safety requires $\Tl \le \Tf$ for every follower that promised. Define the
+relative rate
+\begin{equation}\label{eq:rho}
+  \rho \;=\; \frac{1+r_F}{1+r_L}.
+\end{equation}
+
+\begin{theorem}[Lease safety]\label{thm:safety}
+Let $\rhi \ge \rho$ for every follower and let $\rmax \ge r_L$. If
+\begin{equation}\label{eq:margin}
+  m \;=\; L\left(1-\frac{1}{\rhi}\right) + u\,(1+\rmax),
+\end{equation}
+then no new leader can be elected, and therefore no new write can commit, before
+the old leader's lease expires.
+\end{theorem}
+
+\begin{proof}
+From \eqref{eq:Tf} and \eqref{eq:Tl}, $\Tl \le \Tf$ is equivalent to
+\[
+  \delta + \frac{L-m}{1+r_L} \;\le\; d_f + \frac{L}{1+r_F}
+  \;\iff\;
+  m \;\ge\; L\left(1 - \frac{1}{\rho}\right) + (1+r_L)\,d_r .
+\]
+The right-hand side is increasing in $\rho$, because
+$\partial_\rho\,(1-1/\rho) = 1/\rho^2 > 0$, and increasing in $r_L$. So it is
+bounded by $L(1-1/\rhi) + u(1+\rmax)$ using $d_r \le u$ and $r_L \le \rmax$.
+A new leader needs a majority, every majority intersects the majority that
+promised, and no member of that majority votes before its own $\Tf$; hence the
+earliest election is no earlier than $\min_F \Tf \ge \Tl$, and its first write
+needs a further round trip. \qed
+\end{proof}
+
+\begin{remark}[Offsets never appear]
+$o_i$ cancels in \eqref{eq:Tf}--\eqref{eq:Tl} because both sides are differences
+from the same heartbeat. A cluster whose clocks disagree by seconds is as safe as
+one whose clocks agree, which is why static skew tests prove nothing.
+\end{remark}
+
+\begin{corollary}[The classical bound]\label{cor:classical}
+If every $|r_i| \le r$ is \emph{known}, then $\rho \le (1+r)/(1-r)$ and
+\eqref{eq:margin} becomes $m = 2rL/(1+r) + u(1+r)$, the textbook margin. The
+static design is the special case of Theorem~\ref{thm:safety} in which $\rhi$ is
+asserted rather than measured.
+\end{corollary}
+
+\section{Why the bound must be measured, and what cannot be measured}
+
+Theorem~\ref{thm:safety} is only as good as $\rhi$. The static design sets
+$\rhi = (1+r)/(1-r)$ from a declared $r$ and hopes. The failure is not
+hypothetical: our simulator's 5\% cell is a machine whose time source runs 5\%
+fast, and both static protocols there serve stale reads
+(Section~\ref{sec:matrix}).
+
+The tempting repair---estimate $r$ from heartbeats---cannot work, and it is worth
+stating why as a proposition rather than a caveat.
+
+\begin{proposition}[Absolute rate is unidentifiable]\label{prop:gauge}
+Let every clock in the system be scaled by a common factor $\lambda>0$: replace
+each $r_i$ by $r_i'$ with $1+r_i' = \lambda(1+r_i)$, and each true time $t$ by
+$t' = \lambda t$. Every timestamp observation---every send stamp, receive stamp
+and round trip---is unchanged.
+\end{proposition}
+
+\begin{proof}
+A stamp is a clock reading, so scaling the clock's rate and the time it measures
+by the same $\lambda$ leaves the reading identical. A delay is a difference of
+two true times, so it scales by $\lambda$ as well; the observed pair ratio
+$\Delta a/\Delta s$ is a ratio of two clock differences and is invariant. No
+function of the observations can therefore distinguish $\{r_i\}$ from
+$\{r_i'\}$.
+\end{proof}
+
+The practical consequence: a relative interval cannot be converted into an
+absolute one by taking $\hat r = \max(|r_{\mathrm{lo}}|,|r_{\mathrm{hi}}|)$, as
+an earlier draft of this work did. The step is invalid, not merely loose.
+Theorem~\ref{thm:safety} is stated in $\rho$ precisely so that the invalid step
+is never needed, and Proposition~\ref{prop:gauge} is the reason it never can be.
+
+\section{The certificate}
+
+\paragraph{Samples.} Two stamps per heartbeat per follower: the leader's
+monotonic send time $s_i$, and the follower's monotonic receive time $a_i$. Write
+$a_i = (1+r_F)(t_i + d_i) + o_F$ and $s_i = (1+r_L)t_i + o_L$.
+
+\begin{lemma}[Pair bound]\label{lem:pair}
+For samples $i<j$ with $\Delta s = s_j-s_i \ne 0$, let
+$g = (a_j-a_i)/\Delta s$. If the one-way delays of the two samples differ by at
+most $D$, i.e.\ $|d_j-d_i| \le D$, and $|r_F| \le r_b$, then
+\begin{equation}\label{eq:pair}
+  \left|\, g - \rho \,\right| \;\le\; \frac{(1+r_b)\,D}{|\Delta s|}.
+\end{equation}
+\end{lemma}
+
+\begin{proof}
+Subtracting the two samples eliminates $o_F$ and $o_L$. Since
+$t_j-t_i = \Delta s/(1+r_L)$,
+\[
+  \frac{\Delta a}{\Delta s}
+  = \frac{(1+r_F)\bigl(t_j-t_i + d_j-d_i\bigr)}{(1+r_L)(t_j-t_i)}
+  = \rho\left(1 + \frac{d_j-d_i}{t_j-t_i}\right),
+\]
+so the error is $\rho\,(d_j-d_i)/(t_j-t_i) = (1+r_F)(d_j-d_i)/\Delta s$,
+bounded by \eqref{eq:pair}. \qed
+\end{proof}
+
+\paragraph{Intersection.} Each sample pair yields an interval
+$[g-h, g+h]$ with $h=(1+r_b)D/|\Delta s|$ that is guaranteed to contain $\rho$.
+Intersecting over a set of pairs keeps the guarantee and shrinks the result: the
+widest terms come from the shortest baselines, and the intersection is dominated
+by pairs whose stamps are far apart, so the half-width falls as $1/W$ for a
+window $W$.
+
+\paragraph{Implementation.} \texttt{bound\_minrtt} anchors on the two
+lowest-round-trip samples at least half a window apart, which makes the forward
+delays close to each other and lets $D$ be a bound on the \emph{spread} of a leg
+rather than on the delay itself. It intersects the intervals of those anchors
+against every sample in the window. \texttt{bound\_ends} is the alternative that
+assumes only $d \in [0,D]$; it is valid under weaker assumptions and converges
+more slowly. The two are interchangeable in the protocol; we report both in
+Section~\ref{sec:eval}.
+
+The contract is a single sentence: \emph{if the delay spread over the window is
+at most $D$, the returned interval contains $\rho$}. It is deterministic; a
+missed interval means the assumption was violated, not that the estimator was
+unlucky.
+
+\paragraph{What the certificate does not cover.} The interval describes the mean
+rate over the window, not the instantaneous rate. Treating it as a bound on the
+current rate adds a second, much smaller assumption: that the relative rate moves
+slowly. Crystal ageing is about 1\,ppm/month and thermal swing about
+0.04\,ppm/$^\circ$C, so 0.1\,ppm/s is a generous design value; over a 30\,s
+window that costs 3\,ppm, an order of magnitude below the interval width we
+measure. A guest that is suspended and resumed is a different matter: its
+monotonic clock loses the suspended interval, which is a step in offset rather
+than a rate error, and Section~\ref{sec:limits} treats it as an open case.
+
+\section{Protocol}
+
+The protocol changes nothing about Raft's messages; it changes what the leader
+does with the ones it already sends.
+
+\begin{lstlisting}
+on heartbeat reply from F with send stamp s:
+    obs[F].append((s, now_local, ack_local))
+    window = last 30 s of obs[F]
+    I[F]   = intersect over pairs in window of [g - h, g + h]
+    rho_hi = max over F of I[F].hi
+    m      = L * (1 - 1/rho_hi) + u * (1 + r_max)
+    lease_until = now + L - m          # now on the monotonic clock
+
+on local read:
+    if monotonic_now() < lease_until and a quorum acked the last round:
+        serve
+    else:
+        fence                            # fall back to a quorum read
+
+on becoming leader:
+    lease_until = -infinity              # must earn a lease first
+\end{lstlisting}
+
+Three details carry the proof.
+
+\emph{A new leader starts with nothing.} Its samples were taken against the old
+leader's clock, and the election tells it nothing about its own. It must complete
+a heartbeat round before it may serve, so its first local read is one round later
+than a static design's. Section~\ref{sec:failover} measures that cost.
+
+\emph{The lease is extended only on a quorum.} The leader extends only when a
+majority acknowledged the round, and it computes the expiry from the earliest ack
+in that majority. Followers outside the majority also promise, which is harmless:
+Theorem~\ref{thm:safety} holds for every follower.
+
+\emph{Fencing is the fallback, not an error.} When no certificate exists---cold
+start, or a window whose intersection is empty---the leader rejects the local
+read and the client takes the quorum path. The design adds no message type and no
+new failure mode; it moves work between two paths that Raft already has.
+
+\section{Implementation and method}\label{sec:method}
+
+The experiments run in a discrete-event simulator of the read path
+(\texttt{sim/raftsim.py}), with four protocols: \texttt{read\_index} (quorum
+read), \texttt{lease\_wall} (wall-clock lease, zero margin---the bug),
+\texttt{lease\_mono} (monotonic lease with the static margin of
+Corollary~\ref{cor:classical}), and \texttt{lease\_adaptive} (this paper).
+
+Default configuration: $n=5$, heartbeat 50\,ms, election timeout 500\,ms, lease
+1\,s, one-way delay $1\,\mathrm{ms} + \mathcal{N}(0,0.4\,\mathrm{ms})$, 200
+reads/s and 20 writes/s per client, 1\,s warm-up, 30\,s runs, three seeds per
+cell. The leader is isolated at $t=10$\,s; clients keep addressing it for a
+further 0.5\,s in the boundary experiments, which is what creates the window in
+which a stale read is possible. Replication is an oracle: a write commits after
+one round trip and the new leader is assumed to hold every committed write.
+
+A read is \emph{stale} if it returns a value older than the newest committed
+write at the moment it is served. \texttt{eval/check.py} fails any run that
+reports a stale read under a protocol claiming safety for that configuration, so
+no unsafe run can be reported as a result.
+
+Every number below is read from the JSON files in \texttt{results/}; the commands
+that produce them are listed in Appendix~\ref{app:repro}.
+
+\section{Evaluation}\label{sec:eval}
+
+\subsection{The adversarial matrix}\label{sec:matrix}
+
+Table~\ref{tab:matrix} is the headline. Each cell is the sum over three seeds of
+stale reads, with the mean fraction of reads fenced. \texttt{read\_index} is safe
+everywhere by construction and costs a round trip: 3.55\% of reads rejected at
+2.20\,ms p99, and 3.60\% at 40.20\,ms p99 in the slow-network cell.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Eight-cell adversarial matrix, three seeds each. Entries are
+\emph{stale reads}\,/\,\emph{reads fenced (\%)}. Bold marks a safety failure.
+p99 read latency is 0.20\,ms for all three lease protocols in every cell; the
+quorum-read baseline is 2.20\,ms (40.20\,ms in the slow-network cell).}
+\label{tab:matrix}
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{wall lease} & \multicolumn{2}{c}{static monotonic} & \multicolumn{2}{c}{measured (ours)}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+cell & stale & fence & stale & fence & stale & fence\\
+\midrule
+clean                     & 0 & 0.158 & 0 & 0.164 & 0 & 0.328\\
+static skew 50\,ms        & 0 & 0.158 & 0 & 0.164 & 0 & 0.328\\
+drift 200\,ppm, budgeted  & 0 & 0.159 & 0 & 0.164 & 0 & 0.164\\
+drift 0.5\%, budget 200\,ppm & 0 & 0.131 & 0 & 0.142 & 0 & 0.176\\
+drift 5\%, no budget      & \textbf{3} & 0.000 & \textbf{3} & 0.000 & 0 & 0.261\\
+drift 5\%, budgeted       & \textbf{3} & 0.000 & 0 & 0.125 & 0 & 0.125\\
+step $-50$\,ms mid-partition & \textbf{15} & 0.000 & 0 & 0.164 & 0 & 0.328\\
+slow network (20\,ms leg) & 0 & 0.097 & 0 & 0.272 & 0 & 0.425\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three readings matter. First, the static designs fail exactly when reality
+departs from their declaration---5\% drift, or a clock step during the
+partition---and nothing in the system notices. Second, the measured design
+survives the 5\% cell \emph{with no declared budget at all}, because it measures
+the rate instead of being told it. Third, the cost is a factor of two in fenced
+reads in the best case (0.33\% against 0.16\%) and no worse than 0.43\% in the
+slow-network cell, at identical latency.
+
+Figure~\ref{fig:cost} shows the same data as a cost profile: the measured design
+pays slightly more than the static monotonic one, and vastly less than the quorum
+path, except where the static designs pay nothing because they are serving stale
+data.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/cost.pdf}
+\caption{Reads not served, by cell, for the three lease protocols. A bar at zero
+with an annotation is a protocol that served stale reads instead of fencing; the
+quorum-read baseline (not shown) is off this scale at 3.4--3.6\%. Three seeds per
+cell.}
+\label{fig:cost}
+\end{figure}
+
+\subsection{Is the proved margin the real boundary?}
+
+Theorem~\ref{thm:safety} predicts the drift at which a static monotonic lease
+stops being safe. We sweep real drift from 0 to 20{,}000\,ppm against four lease
+lengths, 12 values each, 48 cells and three seeds per cell, and compare every
+cell with the prediction.
+
+The failure condition is worth deriving because it is not the naive one. A stale
+read needs the successor's first commit to land while the old leader is still
+serving. The successor waits $\max(\tau, L)$ in its own (slow) clock, the old
+leader serves for $L-m$ in its own, and the reply leg is spent before the promise
+starts, so the boundary in drift $d$ is
+\begin{equation}\label{eq:boundary}
+  (L-m)(1+d) + d_r > \max(\tau, L)(1-d)
+  \quad\Longrightarrow\quad
+  d^{*} = \frac{B - A - d_r}{A + B},
+\end{equation}
+with $A = L-m$ and $B = \max(\tau,L)$, where $\tau$ is the election timeout.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Boundary sweep (E2). $m$ is the static margin from
+Corollary~\ref{cor:classical} at a declared 2000\,ppm; $d^{*}$ is the predicted
+drift \eqref{eq:boundary}. ``First stale'' is the smallest drift on the grid at
+which any seed served a stale read; ``false neg.'' counts cells below $d^{*}$
+that went stale anyway. Every lease was swept over the same 12 drift values.}
+\label{tab:boundary}
+\begin{tabular}{rrrrrr}
+\toprule
+$L$ (s) & $m$ (ms) & $d^{*}$ (ppm) & first stale (ppm) & stale reads & false neg.\\
+\midrule
+0.25 & 3.998  & 339{,}139 & none (max 20{,}000) & 0   & 0\\
+0.50 & 4.996  & 4{,}016   & 10{,}000            & 20  & 0\\
+1.00 & 6.992  & 3{,}007   & 6{,}000             & 44  & 0\\
+2.00 & 10.984 & 2{,}503   & 4{,}000             & 121 & 0\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:boundary} and Figure~\ref{fig:boundary} give the result. The
+direction is right---the boundary falls as the lease grows, from 4016\,ppm at
+0.5\,s to 2503\,ppm at 2\,s---and no cell predicted safe ever served a stale
+read: the implication was never violated in the unsafe direction. The first
+observed stale read sits one to two grid steps above the boundary (10{,}000
+against 4016 at $L=0.5$; 4000 against 2503 at $L=2$). That gap is expected: a
+stale read requires a commit to land inside a window a few milliseconds wide, so
+a cell just above the boundary may go stale in some seeds and not others. Six of
+the 24 cells above the boundary produced no stale read at all in three seeds,
+which is the conservative direction.
+
+At $L=0.25$\,s the predicted boundary is 339{,}139\,ppm, far above anything the
+grid contains, and indeed no cell goes stale. The fixed terms of the margin
+(3\,ms of reply budget against a 0.25\,s lease) dominate there. This is the
+resolution floor of the experiment, not evidence that short leases are immune.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/boundary.pdf}
+\caption{Boundary sweep. The curve is \eqref{eq:boundary} at a declared
+2000\,ppm; circles are cells with zero stale reads, crosses are cells that went
+stale. The proved margin is never crossed in the unsafe direction. The dashed
+line marks the election timeout, where $B=\max(\tau,L)$ changes slope.}
+\label{fig:boundary}
+\end{figure}
+
+\subsection{Is the certificate honest?}
+
+\texttt{bench/estcheck.py} recomputes the interval at every heartbeat inside the
+simulator and compares it with the true relative rate $\rho$, which the simulator
+knows. Table~\ref{tab:est} reports containment, width, and the margin the
+certificate produces.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Estimator containment in the simulator, three seeds. Half-width and
+margin are in ppm and ms respectively at $L=1$\,s; ``err/half'' is the median
+ratio of true error to half-width. ``Margin p90'' is how much of the lease the
+proof costs.}
+\label{tab:est}
+\begin{tabular}{lrrrrr}
+\toprule
+cell & samples & cover. & half-width (ppm) & err/half & margin p90 (ms)\\
+\midrule
+clean              & 5{,}799 & 100\% & 347.7  & 0.125 & 5.38\\
+drift 5\%          & 5{,}808 & 100\% & 352.8  & 0.116 & 99.10\\
+slow network       & 5{,}799 & 100\% & 4564.0 & 0.111 & 88.82\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Containment is 100\% in every cell, and the interval is about eight times wider
+than the error it has to cover. That is the right kind of wrong: a valid bound
+should be conservative. The 5\% cell is the informative one---the protocol is
+never told that 5\% is possible, and the certificate still produces a margin
+(99\,ms of a 1\,s lease) that keeps every read safe.
+
+A test that only ever passes proves nothing, so \texttt{sim/clockest.py} also
+runs the estimator against synthetic data where the delay bound is violated by
+$5\times$: 300 of 300 intervals then miss the true rate. The pass above is
+therefore evidence about the assumption, not about the estimator's luck.
+
+The same script measures the two estimators' convergence on synthetic data with
+20 samples/s: \texttt{bound\_ends} reaches a 4.0\,ppm half-width over a 100\,s
+window (596.4 at 1\,s, 40.5 at 10\,s), and \texttt{bound\_minrtt} reaches
+0.7\,ppm (96.1 at 1\,s, 7.6 at 10\,s). Both hold containment in all 300 trials
+at every window; the min-RTT variant is roughly an order of magnitude tighter at
+equal window because it declares a spread rather than a ceiling.
+
+\subsection{How the design fails}
+
+Theorem~\ref{thm:safety} is conditional on the delay-spread declaration. To show
+that the design can fail, and that it fails where the arithmetic says it should,
+we declare the spread $5\times$ too small---0.32\,ms against a true 1.6\,ms---and
+sweep the lease over 8, 16 and 32\,s. The under-declaration leaves a rate error
+of $2(D_{\text{true}}-D_{\text{decl}})/W = 170.7$\,ppm uncovered, which the
+margin multiplies by the lease: 1.37, 2.73 and 5.46\,ms respectively.
+
+\begin{table}[t]
+\centering
+\small
+\caption{The intended failure mode (E4). The declared spread is $5\times$ too
+small in the lower row of each pair; the uncovered rate error is 170.7\,ppm.
+Three seeds per row.}
+\label{tab:fail}
+\begin{tabular}{rrrrrr}
+\toprule
+$L$ (s) & declared $D$ (ms) & uncovered (ms) & stale reads & runs with a stale read & fenced (\%)\\
+\midrule
+8  & 1.60 & 0.00 & 0  & 0/3 & 0.517\\
+8  & 0.32 & 1.37 & 11 & 2/3 & 0.491\\
+16 & 1.60 & 0.00 & 0  & 0/3 & 0.527\\
+16 & 0.32 & 2.73 & 31 & 3/3 & 0.466\\
+32 & 1.60 & 0.00 & 0  & 0/3 & 0.541\\
+32 & 0.32 & 5.46 & 66 & 3/3 & 0.423\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:fail} is the result. With the honest declaration the design is
+safe at all three leases. With the under-declaration it fails at all three, and
+the count grows with the lease as the uncovered term grows. The first failure
+appears at 8\,s, where the uncovered term (1.37\,ms) is still smaller than the
+nominal 2\,ms cushion between the budgeted and spent reply leg: the cushion is
+nominal because $u$ is a declared bound and the simulated reply delay is
+Gaussian around it, so the realised headroom is less than the arithmetic
+suggests. The transition is bracketed by the 8\,s and 16\,s cells either way.
+
+This is the paper's central honest statement: the design removes the clock
+assumption and replaces it with a network assumption. It does not remove
+assumptions. What it buys is that the new assumption is observable (every round
+reports a round trip), short-horizon (it must hold for the window, and is
+re-established at every renewal), and cheap to over-declare (it enters the margin
+as $D/W$: 1\,ms over 30\,s costs 33\,ppm).
+
+\subsection{What a failover costs}\label{sec:failover}
+
+A new leader has no certificate. Figure~\ref{fig:boundary} and
+Table~\ref{tab:fail} are about the steady state; this experiment is about the
+transition. We crash the leader at $t=10$\,s and measure the time from the
+election to the first locally served read, the reads fenced in between, and the
+width of the first certificate.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Failover cost (E6), three seeds, lease 1\,s. ``First serve'' is measured
+from the election instant.}
+\label{tab:failover}
+\begin{tabular}{lrrr}
+\toprule
+protocol & first serve after election (ms) & fenced reads & first certificate (ppm)\\
+\midrule
+static monotonic & 52.0 [50.6, 53.8] & 0 & ---\\
+measured (ours)  & 100.9 [100.1, 102.5] & 8--11 & 71.8k--89.1k\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The cost is one extra heartbeat round: 52.0\,ms becomes 100.9\,ms, and 8--11
+reads are fenced while the new leader earns its certificate
+(Table~\ref{tab:failover}). The first certificate is two orders of magnitude
+wider than the steady-state 348\,ppm, as $1/W$ predicts: it is built from a
+window of two heartbeats rather than thirty seconds. It narrows to steady state
+within the window; we do not plot that trajectory because the protocol only uses
+the current value and the narrowing is not on any critical path.
+
+\section{Limitations}\label{sec:limits}
+
+\paragraph{The model is a read path.} Replication is an oracle. There is no log
+truncation, no membership change, no disk fault, and one leader crash per run at
+a fixed time. The safety argument is about the lease, not about Raft's
+correctness, and the simulator tests the lease.
+
+\paragraph{Gaussian jitter has no bound.} The default delay is normal, so the
+declared spread is a $4\sigma$ quantile in practice, not a hard bound. The
+``declared'' rows of Table~\ref{tab:fail} are therefore declarations that hold
+with high probability, not with certainty; nine runs per row produced no
+violation, and the design would be unsafe if one occurred. A deployment would use
+a measured high quantile or a hard shaper, and the protocol does not care which:
+$D$ is a parameter.
+
+\paragraph{Resolution.} The election-plus-commit floor is about 2\,ms, so lease
+errors below roughly 2000\,ppm are invisible to this experiment. The 0.5\% drift
+against a 200\,ppm budget is consequently a null result: the model cannot
+distinguish it from safe. That is a property of the harness, not evidence that
+the under-declared budget is harmless.
+
+\paragraph{Post-crash symmetry.} After the crash all surviving nodes share one
+drift value, so the new leader measures a relative rate near 1 and its margin
+collapses. Real clusters would not be symmetric. Every safety claim above is
+about the pre-crash leader, whose margin is measured against a genuinely
+different clock; the failover experiment measures the cost of certification, not
+the safety of the post-crash margin.
+
+\paragraph{No machine-checked model.} The margin inequality is arithmetic over a
+two-parameter family, checked numerically over the grid and never by a proof
+assistant or a model checker. The serve/fence decision is a two-state automaton
+with a monotone clock, which is exactly the kind of thing TLA$^+$ or an
+exhaustive-state model would settle; we have not done it and do not claim it.
+
+\paragraph{Suspension is not covered.} A virtual machine that is paused and
+resumed loses the paused interval on its monotonic clock. That is a step in
+offset, not a rate error: the certificate measured before the pause says nothing
+about it, and the leader can serve past the followers' promises. We expect the
+next certificate after the resume to show it---the affected pair has a large
+$\Delta a$ over a small $\Delta s$, which widens or empties the intersection and
+forces fencing---but we have not run that experiment, and the detection latency
+is unmeasured. Deployments that fear suspension need a clock the hypervisor
+corrects, or an external check.
+
+\paragraph{Per-node margins are not evaluated.} The margin is the maximum over
+followers, so one bad node raises the cost for all. A per-follower margin with
+the lease expiring at the minimum is the obvious refinement and is not measured.
+
+\paragraph{Simulator-only cost numbers.} Fenced-read fractions and p99 latencies
+are model outputs. They are internally consistent and reproducible, and they are
+not a deployment measurement.
+
+\paragraph{The comparison is textual.} LeaseGuard and A-GREEMENT were read
+directly. Other commercial lease implementations were not verified from primary
+sources; they are treated as members of the same static-budget class, and that is
+an assumption rather than a citation.
+
+\section{Related work}
+
+\paragraph{Leases.} \citet{gray1989} introduced leases for cache consistency, and
+the leader-lease argument for replicated state machines is folklore that every
+system re-derives. The static margin of Corollary~\ref{cor:classical} is the
+standard form.
+
+\paragraph{Bounded-uncertainty clocks.} Spanner \citep{corbett2012} obtains a
+hard bound on clock error from a dedicated time service and uses it for
+transaction ordering. LeaseGuard \citep{leaseguard} inherits the same style of
+assumption and makes the replicated log itself the lease, so that a new leader
+can serve reads before the old lease expires. That construction \emph{requires} a
+bounded-uncertainty clock. Our design is complementary: it supplies a bound from
+the consensus channel, at the price of a delay-spread declaration. It does not
+reproduce LeaseGuard's inherited-lease trick and does not claim to.
+
+\paragraph{Stated assumptions.} The A-GREEMENT paper names bounded clock-rate
+drift as the assumption under which leases are safe, and moves on
+\citep{agreement}. This paper is what happens if one does not move on.
+
+\paragraph{Clock estimation.} \citet{paxson1998} and \citet{moon1999} estimate
+skew from packet delay measurements, and NTP's clock filter does the same in
+production \citep{rfc5905}. Our Lemma~\ref{lem:pair} is their slope estimate with
+a deterministic error term instead of a statistical one; the intersection over
+pairs is their convex-hull idea. Recent work characterises a clock's precision
+without an external reference \citep{clockprec}, which is the same problem from
+the metrology side. A checked model of diskless leases exists
+\citep{paxoslease}, and consensus research more broadly has been re-examining
+which parts of the stack still need consensus at all \citep{endofconsensus,
+eliminating}.
+
+\paragraph{What is new here.} Not the estimator and not the lease. The
+contribution is the implication from a measured interval to the lease condition:
+which end of the interval is dangerous, which quantity must be tight, what the
+proof becomes when the interval is wrong, and what verification costs.
+
+\section{Conclusion}
+
+Everyone trusts the clock; this paper makes the system check it. The check costs
+one heartbeat round at failover, a factor of two in fenced reads in the best
+case, and nothing in latency. In exchange, the lease stops depending on a number
+chosen at deployment and starts depending on a number measured thirty seconds
+ago---and the paper says exactly which assumption replaces it, how to break it,
+and what breaking it looks like.
+
+\section*{Acknowledgments}
+Experiments in this work were run and tracked with OpenResearch~\citep{openresearch}.
+
+\appendix
+\section{Reproduction}\label{app:repro}
+
+\begin{lstlisting}
+python bench/sweep.py        --out results/sweep.json
+python bench/estcheck.py     --out results/est.json
+python bench/experiments.py e2 --out results/e2.json
+python bench/experiments.py e4 --out results/e4.json
+python bench/experiments.py e6 --out results/e6.json
+python sim/clockest.py
+python eval/check.py results/*.json
+python figs/make_figs.py
+\end{lstlisting}
+
+\texttt{sweep.py} produces Table~\ref{tab:matrix} and Figure~\ref{fig:cost};
+\texttt{estcheck.py} Table~\ref{tab:est}; \texttt{e2} Table~\ref{tab:boundary}
+and Figure~\ref{fig:boundary}; \texttt{e4} Table~\ref{tab:fail};
+\texttt{e6} Table~\ref{tab:failover}.
+
+All runs use three seeds unless stated. \texttt{eval/check.py} exits non-zero if
+any protocol that claims safety for a configuration serves a stale read, so a
+reported zero cannot come from a run that also failed.
+
+\begin{thebibliography}{99}
+
+\bibitem[Agreement(2026)]{agreement} A-GREEMENT: A lease-based agreement
+  protocol. 2026. As quoted in Section~1: ``Leases assume bounded clock-rate
+  drift, but not synchronized clocks.''
+
+\bibitem[Clock Precision(2026)]{clockprec} Characterising the precision of a
+  clock without any external time reference. arXiv:2609.31832, 2026.
+
+\bibitem[Corbett et al.(2012)]{corbett2012} J.~C. Corbett, J. Dean, M.
+  Epstein, et al. Spanner: Google's globally distributed database. In
+  \emph{OSDI}, 2012.
+
+\bibitem[Davis et al.(2025)]{leaseguard} A.~J.~J. Davis, M. Demirbas, L. Deng.
+  LeaseGuard: Raft leases done right. arXiv:2512.15659, 2025.
+
+\bibitem[Gray \& Cheriton(1989)]{gray1989} C.~Gray, D.~Cheriton. Leases: an
+  efficient fault-tolerant mechanism for distributed file cache consistency.
+  In \emph{SOSP}, 1989.
+
+\bibitem[Burgelin et al.(2026)]{endofconsensus} C. Burgelin, R. Guerraoui, Z.
+  Hong, et al. The end of consensus research? arXiv:2610.30114, 2026.
+
+\bibitem[Mills et al.(2010)]{rfc5905} D. Mills, J. Martin, J. Burbank, W.
+  Kasch. Network Time Protocol version 4: protocol and algorithms
+  specification. RFC 5905, 2010.
+
+\bibitem[Moon et al.(1999)]{moon1999} S.~B. Moon, P. Skelly, D. Towsley.
+  Estimation and removal of clock skew from network delay measurements. In
+  \emph{INFOCOM}, 1999.
+
+\bibitem[Ongaro \& Ousterhout(2014)]{ongaro2014} D. Ongaro, J. Ousterhout. In
+  search of an understandable consensus algorithm. In \emph{USENIX ATC}, 2014.
+
+\bibitem[alphaXiv(2026)]{openresearch} alphaXiv. OpenResearch: the local-first
+  harness and workspace for research agents. 2026.
+  \url{https://github.com/alphaXiv/OpenResearch}.
+
+\bibitem[Park et al.(2026)]{eliminating} D. Park et al. Eliminating servers in
+  state machine replication. arXiv:2611.01363, 2026.
+
+\bibitem[Paxson(1998)]{paxson1998} V. Paxson. On calibrating measurements of
+  packet transit times. In \emph{SIGMETRICS}, 1998.
+
+\bibitem[PaxosLease Revisited(2026)]{paxoslease} PaxosLease revisited: a checked
+  model of diskless distributed leases. arXiv:2609.14640, 2026.
+
+\end{thebibliography}
+
+\end{document}

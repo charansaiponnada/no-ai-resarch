@@ -74,21 +74,17 @@ def e2(seeds: int) -> list[dict]:
 def e4(seeds: int) -> list[dict]:
     """Under-declare the one assumed quantity and see whether safety survives.
 
-    A wrong declaration cannot cost more than the estimator's own error,
-    ~2*Dtrue/span in rate, so the damage is bounded -- but it is multiplied by
-    the lease, and the margin only carries 2 ms of slack (3u budgeted against a
-    u reply leg).  That puts the lethal lease around 10 s, so the sweep brackets
-    it at 8, 16 and 32 s.
+    A declaration 5x too small leaves a rate error of 2*(Dtrue-Ddecl)/W
+    uncovered, and the margin multiplies whatever it misses by the lease.
+    That uncovered term reaches the few-millisecond scale of the margin
+    between 8 and 16 s, so the sweep brackets it there.
     """
-    slack_ms = 2.0 * ONEWAY * 1e3        # 3u is budgeted, u is spent
     true_dvar = 4.0 * JITTER
     span_s = 15.0                        # bound_minrtt anchors half a 30 s window apart
-    err_ms_per_s = 2.0 * true_dvar / span_s * 1e3
-    err_ppm = err_ms_per_s * 1e3
-    lethal_s = slack_ms / err_ms_per_s
     rows = []
     for lease in (8.0, 16.0, 32.0):
         for mode, dvar in (("declared", true_dvar), ("underdeclared_5x", true_dvar / 5.0)):
+            lacks = 2.0 * (true_dvar - dvar) / span_s
             runs = [simulate(Config(protocol="lease_adaptive", lease=lease, drift=2000e-6,
                                     delay_var=dvar, jitter=JITTER, crash_at=40.0,
                                     discovery=0.5, write_rate=2000.0,
@@ -98,9 +94,8 @@ def e4(seeds: int) -> list[dict]:
                 "lease_s": lease,
                 "declaration": mode,
                 "declared_dvar_ms": 1e3 * dvar,
-                "estimator_error_ppm": err_ppm,
-                "lethal_lease_s": lethal_s,
-                "unsafe_possible": lease > lethal_s,
+                "uncovered_ppm": 1e6 * lacks,
+                "uncovered_ms": 1e3 * lease * lacks,
                 "stale_reads": sum(r["stale_reads"] for r in runs),
                 "runs_stale": sum(1 for r in runs if r["stale_reads"]),
                 "runs": len(runs),

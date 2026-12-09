@@ -22,7 +22,7 @@ CELLS = [
     ("clean", {}),
     ("skew50ms", {"skew": 0.05}),
     ("drift200ppm", {"drift": 200e-6, "assumed_drift": 200e-6}),
-    ("drift2000ppm_underbudgeted", {"drift": 5000e-6, "assumed_drift": 200e-6}),
+    ("drift0p5pct_underbudgeted", {"drift": 5000e-6, "assumed_drift": 200e-6}),
     ("drift5pct_unbudgeted", {"drift": 0.05}),
     ("drift5pct_budgeted", {"drift": 0.05, "assumed_drift": 0.05}),
     ("step_during_partition", {"step_at": 10.5, "step_size": -0.05}),

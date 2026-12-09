@@ -1,3 +1,12 @@
 __pycache__/
 *.pyc
 results/
+paper.aux
+paper.log
+paper.fls
+paper.fdb_latexmk
+paper.out
+paper.synctex.gz
+paper.toc
+paper.bbl
+paper.blg
